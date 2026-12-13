@@ -366,6 +366,15 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
+            if id == "library.findMissing"
+                && !params.get("found").is_some_and(Value::is_array)
+                && let Some(folder) = params.get("folder").and_then(Value::as_str)
+            {
+                // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
+                let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
+                ctx.request_repaint();
+                return started;
+            }
             if id == "library.findSimilar" {
                 // reads every photo: on a worker thread, answered when it is done
                 let started = crate::find_similar::ask(app, &params, req.reply.clone());
@@ -387,6 +396,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             ok(Value::Array(
                 app.widgets.iter().filter(|(id, _)| id.contains(filter)).map(|(id, r)| json!({"id": id, "rect": rect_json(*r)})).collect(),
             ))
+        }
+        "ui.revealWidget" => {
+            let Some(id) = s("id") else { return err("missing `id`") };
+            match crate::panels::keyword_list::reveal(app, ctx, id) {
+                Ok(()) => {
+                    ctx.request_repaint();
+                    ok(Value::Null)
+                }
+                Err(e) => err(e),
+            }
         }
         "ui.dropFiles" => {
             // every entry must be a string: a script is not told `ok` for a part of what it sent
@@ -422,6 +441,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    if let Err(error) = u.fold_legacy_scope_key(p) {
+                        return err(error);
+                    }
                     if let Err(error) = crate::docking::set_widths(&mut u, p) {
                         return err(error);
                     }
@@ -451,6 +473,14 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
+                    // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
+                    // the photo and frame would jump back)
+                    u.crop_pan = app.ui.crop_pan;
+                    u.crop_pan_norm = app.ui.crop_pan_norm;
+                    u.crop_pan_rect = app.ui.crop_pan_rect;
+                    u.crop_pan_photo = app.ui.crop_pan_photo;
+                    // the crop a Straighten drag began with: the drag's next step does not begin it again
+                    u.crop_angle_from = app.ui.crop_angle_from;
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_deref());
                     app.ui = u;
@@ -647,7 +677,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), &|path| std::path::Path::new(path).exists())?;
+        let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), lightcraft_engine::export::Disk::native())?;
         let mut out = json!({"files": files});
         // Photos may take minutes (and waits for the permission prompt): in the desktop app on a
         // worker, never on this (UI) thread; the app announces the outcome and
@@ -883,7 +913,8 @@ pub(crate) fn gesture_events_at(
             Ok(GestureOutcome::done(Value::Null))
         }
         "ui.text" => {
-            app.synthetic.push(egui::Event::Text(s("text").unwrap_or("").to_string()));
+            let Some(text) = s("text") else { return Err("ui.text: `text` must be a string".into()) };
+            app.synthetic.push(egui::Event::Text(text.to_string()));
             ctx.request_repaint();
             Ok(GestureOutcome::done(Value::Null))
         }
@@ -899,6 +930,9 @@ pub(crate) fn gesture_events_at(
             // below cannot promise dispatch or delivery. With `text`, the synthetic
             // Event::Paste is filtered and canceled like other injected input.
             // The exact request's successful own-output witness already passed this one eligibility engine.
+            if p.get("text").is_some_and(|text| !text.is_string()) {
+                return Err("ui.clipboard: `text` must be a string".into());
+            }
             if !(matches!(paste, PasteDispatch::OwnOutput(true)) && s("action") == Some("paste") && s("text").is_none()) {
                 clipboard.check()?;
             }
