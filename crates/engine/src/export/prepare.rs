@@ -44,8 +44,7 @@ pub struct PreparedExport {
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
     pub source_dir: Option<String>,
-    /// The already-expanded, cleaned subfolder path for this item. Resolved once per batch at
-    /// preparation time; no raw variable tokens are present.
+    /// Relative folder prepared for this photo. Unknown tokens stay as typed.
     pub subfolder: String,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
@@ -83,8 +82,7 @@ enum Work {
 }
 
 /// What the Export Subfolder template's `{album}` expands to: the name of the album the library
-/// is showing, or `None` when it isn't showing one. [`super::place::expand_subfolder`] cleans it
-/// ([`super::place::clean_album_name`]) before use.
+/// is showing, or `None` when it isn't showing one. [`super::clean_album_name`] cleans it before use.
 fn export_album_name(session: &crate::Session) -> Option<String> {
     match session.source {
         crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
@@ -132,11 +130,46 @@ pub const SUBFOLDER_ALBUM_WARNINGS: &[&str] = &[
 /// `to` and `photos` (how many photos are exported) say where it goes: one photo to an exact file path ignores the
 /// subfolder, so there is nothing to warn about. `None` for `to` means a folder export (the dialog).
 pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: Option<&Destination>, photos: usize) -> Option<String> {
-    if !o.subfolder.contains("{album}") {
+    let selection = &session.selection;
+    let ids = if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids };
+    album_warning(session, o, to, photos, ids)
+}
+
+/// As [`subfolder_album_warning`], using the photos requested by the command, which may
+/// differ from the selection shown in the dialog.
+pub fn subfolder_album_warning_for(
+    session: &crate::Session,
+    o: &ExportOptions,
+    to: &Destination,
+    ids: &[lightcraft_catalog::PhotoId],
+) -> Option<String> {
+    album_warning(session, o, Some(to), ids.len(), ids)
+}
+
+fn album_warning(
+    session: &crate::Session,
+    o: &ExportOptions,
+    to: Option<&Destination>,
+    photos: usize,
+    ids: &[lightcraft_catalog::PhotoId],
+) -> Option<String> {
+    use super::params::{FolderPart, subfolder_parts};
+
+    let mut uses_album = false;
+    let mut per_photo = false;
+    for part in subfolder_parts(&o.subfolder) {
+        if let FolderPart::Token(tag) = part {
+            match tag[1..tag.len() - 1].trim().to_ascii_lowercase().as_str() {
+                "album" => uses_album = true,
+                "date" | "hour" => {}
+                _ => per_photo = true,
+            }
+        }
+    }
+    if !uses_album {
         return None;
     }
     let album = export_album_name(session);
-    // the same cleaning `expand_subfolder` gives the name
     if album.as_deref().is_some_and(|a| !super::place::clean_album_name(a).is_empty()) {
         return None;
     }
@@ -144,8 +177,16 @@ pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: 
     if photos == 1 && to.is_some_and(|d| d.exact.is_some()) {
         return None;
     }
-    // the template as the export will expand it with `{album}` empty: empty means the destination folder itself
-    let goes_to_root = super::place::expand_subfolder(&o.subfolder, None, None).is_empty();
+    // Only say that every file goes to the root if no photo has another folder.
+    // For a batch-only template, one expansion suffices even on a large selection.
+    let now = super::place::local_now();
+    let mut targets = ids.iter().filter_map(|id| session.catalog.photo(*id)).enumerate();
+    let goes_to_root = match targets.next() {
+        None => o.expand_subfolder_for(&craft_naming::NameInput::default(), 1, None, now).is_empty(),
+        Some((_, first)) => {
+            o.subfolder_for(first, 1, None, now).is_empty() && (!per_photo || targets.all(|(i, p)| o.subfolder_for(p, i + 1, None, now).is_empty()))
+        }
+    };
     let own_folders = o.destination_mode == DestinationMode::SameAsOriginal;
     let w = match (album.is_some(), goes_to_root, own_folders) {
         (false, true, false) => SUBFOLDER_NO_ALBUM_TO_FOLDER,
@@ -192,7 +233,7 @@ fn prepare_guarded(
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    let subfolder = super::place::expand_subfolder(&o.subfolder, album, now);
+    let subfolder = o.subfolder_for(p, seq, album, now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
     let o = if o.hdr && !p.develop.hdr.enabled {
@@ -221,7 +262,8 @@ fn prepare_guarded(
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h));
+        let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
+        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
         }
@@ -300,6 +342,17 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     let scale = edge as f64 / long.max(1) as f64;
     let src_px = (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize;
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
+}
+
+/// Working memory the spots of `s` add to rendering photo `p` at `out` pixels: the copies of what
+/// they read from the image before any of them ran ([`lightcraft_pipeline::spots::snapshot_bytes`]).
+fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::DevelopSettings, apply_crop: bool, out: (usize, usize)) -> usize {
+    if s.spots.is_empty() {
+        return 0;
+    }
+    let frame =
+        lightcraft_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, s, apply_crop, p.embedded_lens.as_deref());
+    lightcraft_pipeline::spots::snapshot_bytes(&s.spots, &frame, out.0, out.1, frame.px_per_long(out.0))
 }
 
 impl PreparedExport {
