@@ -107,6 +107,8 @@ impl LightTheme {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppSettings {
+    /// Last scan chosen in Synchronize Folder. Older settings use Full.
+    pub sync_mode: lightcraft_engine::sync::SyncMode,
     /// Library opened at launch when no `--library` is given (empty = the default location).
     pub library_path: String,
     /// Libraries opened recently, newest first (File ▸ Open Recent Library; at most
@@ -139,6 +141,9 @@ pub struct AppSettings {
     pub import_dropped_directly: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
+    /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
+    /// (it has frozen such Macs, #5813, #5951); from then on the `gpu` choice is the user's.
+    pub older_amd_checked: bool,
     /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
     pub compose_window: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
@@ -241,6 +246,7 @@ pub enum LightroomImport {
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
+            sync_mode: Default::default(),
             library_path: String::new(),
             recent_libraries: Vec::new(),
             recent_opened: Default::default(),
@@ -252,6 +258,7 @@ impl Default for AppSettings {
             close_dialogs_outside: false,
             import_dropped_directly: false,
             gpu: true,
+            older_amd_checked: false,
             compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),
