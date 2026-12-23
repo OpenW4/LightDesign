@@ -503,7 +503,7 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
         || id == "view.colorMixer"
         || id == "photo.convertNegative"
         || id.starts_with("section.")
-        || id.starts_with("tool.") && id != "tool.none")
+        || id.starts_with("tool.") && id != "tool.none" && id != "tool.wbOptions")
         && app.ui.right != crate::state::RightPanel::None
     {
         Some(Panel::Tools)
@@ -516,6 +516,11 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
         reveal(&mut workspace, panel)?;
         cancel_replaced_gesture(app, Some(&workspace));
         app.ui.docking = Some(workspace);
+        app.dock_revealed = Some(panel);
+        // wherever the command ran, a pass follows that brings the panel to the front ([`show`])
+        if let Some(ctx) = &app.egui_ctx {
+            ctx.request_repaint();
+        }
     }
     Ok(())
 }
@@ -529,11 +534,26 @@ pub(crate) fn drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui:
     })
 }
 
-/// Whether a floating dock window the last pass drew lies under `pos`. The framework's floating windows are not egui
-/// areas, so egui's layer test (the title bar's empty area asks it) does not see them.
+fn float_bounds_key() -> egui::Id {
+    egui::Id::unique("lightcraft-dock-float-bounds")
+}
+
+/// The framework keeps floating windows inside the dock bounds without updating their saved rects.
+/// Preserve the integrated title bar's protection for windows placed across the top of the body.
 pub(crate) fn floating_window_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    let Some(Some(rendered)) = ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())) else { return false };
-    rendered.layout().floating.iter().any(|window| window.rect.contains(pos))
+    let (rendered, bounds) =
+        ctx.data(|data| (data.get_temp::<Option<Arc<Workspace>>>(rendered_key()), data.get_temp::<(egui::Rect, f32)>(float_bounds_key())));
+    let Some(Some(rendered)) = rendered else { return false };
+    rendered.layout().floating.iter().any(|window| {
+        let Some((bounds, chrome)) = bounds else { return window.rect.contains(pos) };
+        // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
+        let Some(&anchor) = window.panels().next() else { return false };
+        let limits = panel_limits(anchor).around(egui::vec2(0.0, chrome));
+        let frame = egui::Rect::from_min_size(window.rect.min, limits.clamp(window.rect.size()));
+        let mut rect = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
+        rect.min.y = rect.min.y.min(window.rect.top());
+        rect.contains(pos)
+    })
 }
 
 /// Whether a floating dock window the last pass drew covers `pos` over a target at `rect` outside that window. The
@@ -714,8 +734,8 @@ fn merged_innermost(workspace: &Workspace, front: Option<Panel>) -> Option<Works
 /// `workspace` as it is shown in `room`, which the saved layout is left as: its dock columns narrowed to leave the
 /// photo [`crate::state::MIN_PHOTO_WIDTH`] ([`narrowed`]); and, where even their minimum widths do not fit, the
 /// photo-side column of a dock with several merged into the one outside it as tabs ([`merged_innermost`]) until they
-/// do, so the photo narrows to its minimum instead of the docks drawing over it. `front` is the tab the user last
-/// chose in a merged group.
+/// do, so the photo narrows to its minimum instead of the docks drawing over it. `front` is the tab last chosen in a
+/// merged group.
 fn fitted(workspace: &Workspace, room: f32, front: Option<Panel>) -> Workspace {
     let mut base = workspace.clone();
     loop {
@@ -730,7 +750,8 @@ fn fitted(workspace: &Workspace, room: f32, front: Option<Panel>) -> Workspace {
     }
 }
 
-/// Where [`show`] keeps the tab the user chose in a group of merged columns ([`fitted`]).
+/// Where [`show`] keeps the tab chosen in a group of merged columns ([`fitted`]): the one the user clicked, or the
+/// one a command revealed.
 fn front_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-front")
 }
@@ -879,7 +900,20 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
     let front = ui.data(|d| d.get_temp::<Option<Panel>>(front_key())).flatten();
-    let shown = shown_workspace(&fitted(&workspace, ui.available_width(), front));
+    let mut fit = fitted(&workspace, ui.available_width(), front);
+    // a panel a command revealed comes to the front of the group this pass merged it into: one the saved layout
+    // shows and this pass would draw behind another tab. In a layout that already shows it, or once the panel is
+    // closed again, nothing is kept, so a reveal in a wide window does not choose the tab of a narrow one later
+    // (a screenshot's own draw leaves it for the window's)
+    let revealed = if app.drawing_offscreen { app.dock_revealed } else { app.dock_revealed.take() };
+    if let Some(panel) = revealed
+        && exposed_in(&workspace, panel)
+        && !exposed_in(&fit, panel)
+    {
+        ui.data_mut(|d| d.insert_temp(front_key(), Some(panel)));
+        fit = fitted(&workspace, ui.available_width(), Some(panel));
+    }
+    let shown = shown_workspace(&fit);
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;
@@ -911,6 +945,9 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     #[cfg(test)]
     ui.ctx().data_mut(|data| data.insert_temp(columns_key(), output.columns.clone()));
+    if let Some(space) = &output.float_space {
+        ui.data_mut(|data| data.insert_temp(float_bounds_key(), (space.area, space.chrome)));
+    }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {
         let ui = &mut canvas;
@@ -927,9 +964,9 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
             crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid => crate::panels::grid::show(app, ui),
             crate::state::ViewMode::Detail => crate::panels::detail::show(app, ui),
-            crate::state::ViewMode::Compare => crate::panels::compare::show_compare(app, ui),
-            crate::state::ViewMode::Survey => crate::panels::compare::show_survey(app, ui),
-            crate::state::ViewMode::Reference => crate::panels::compare::show_reference(app, ui),
+            crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => {
+                crate::panels::compare::show(app, ui)
+            }
             crate::state::ViewMode::People => crate::panels::people::show(app, ui),
             crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
         });
